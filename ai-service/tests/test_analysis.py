@@ -2,6 +2,10 @@ from fastapi.testclient import TestClient
 
 from app.main import app
 
+from unittest.mock import AsyncMock, patch
+
+from app.services.ollama_client import OllamaClientError
+
 
 client = TestClient(app)
 
@@ -102,3 +106,105 @@ def test_analyze_rejects_timestamp_without_timezone():
     )
 
     assert response.status_code == 422
+
+
+@patch(
+    "app.api.routes.analysis.diagnose_incidents",
+    new_callable=AsyncMock
+)
+
+
+def test_analyze_returns_ai_diagnosis(mock_diagnose):
+    mock_diagnose.return_value = [
+        {
+            "incidentId": "INC-001",
+            "explanation": "Repeated payment failures were detected.",
+            "recommendations": [
+                "Inspect payment service logs.",
+                "Check database connectivity."
+            ]
+        }
+    ]
+
+    response = client.post(
+        "/api/v1/analyze",
+        json={
+            "logs": [
+                create_log(level="ERROR", event="PAYMENT_FAILED"),
+                create_log(level="ERROR", event="PAYMENT_FAILED"),
+                create_log(level="ERROR", event="PAYMENT_FAILED")
+            ]
+        }
+    )
+
+    assert response.status_code == 200
+
+    data = response.json()["data"]
+
+    assert data["incidentCount"] == 1
+    assert data["diagnosisStatus"] == "completed"
+    assert data["diagnoses"] == mock_diagnose.return_value
+
+    mock_diagnose.assert_awaited_once()
+
+
+@patch(
+    "app.api.routes.analysis.diagnose_incidents",
+    new_callable=AsyncMock
+)
+
+
+def test_analyze_preserves_results_when_ollama_fails(mock_diagnose):
+    mock_diagnose.side_effect = OllamaClientError(
+        "Unable to communicate with Ollama"
+    )
+
+    response = client.post(
+        "/api/v1/analyze",
+        json={
+            "logs": [
+                create_log(level="ERROR", event="PAYMENT_FAILED"),
+                create_log(level="ERROR", event="PAYMENT_FAILED"),
+                create_log(level="ERROR", event="PAYMENT_FAILED")
+            ]
+        }
+    )
+
+    assert response.status_code == 200
+
+    data = response.json()["data"]
+
+    assert data["incidentCount"] == 1
+    assert data["anomalyCount"] > 0
+    assert data["diagnosisStatus"] == "unavailable"
+    assert data["diagnoses"] == []
+
+    mock_diagnose.assert_awaited_once()
+
+
+@patch(
+    "app.api.routes.analysis.diagnose_incidents",
+    new_callable=AsyncMock
+)
+
+
+def test_analyze_skips_ollama_when_no_incidents(mock_diagnose):
+    response = client.post(
+        "/api/v1/analyze",
+        json={
+            "logs": [
+                create_log(),
+                create_log(level="WARN")
+            ]
+        }
+    )
+
+    assert response.status_code == 200
+
+    data = response.json()["data"]
+
+    assert data["incidentCount"] == 0
+    assert data["diagnosisStatus"] == "not_required"
+    assert data["diagnoses"] == []
+
+    mock_diagnose.assert_not_awaited()
